@@ -328,7 +328,7 @@ class Inkling2DSparkTP2Drafter:
             self._xg_flag[peer], self._xg_flag[r], self._xg_seq[r], self._xg_to[r], out,
         )
 
-    def _draft_core(self, r: int, s_ctl: torch.Tensor, ctx: torch.Tensor, num_draft: int, out: torch.Tensor):
+    def _draft_core(self, r: int, s_ctl: torch.Tensor, ctx: torch.Tensor, num_draft: int, out: torch.Tensor, conf: Optional[torch.Tensor] = None):
         """Graph-safe rank-r draft step. s_ctl = [anchor, cur_pos, n_commit] on device; ctx = local [M, 4, D].
         Both ranks hold identical replicated activations; only partial sums cross GPUs."""
         B = self.block_size
@@ -392,7 +392,17 @@ class Inkling2DSparkTP2Drafter:
             gate = torch.sigmoid(g_raw)
             state = gate * state + (1.0 - gate) * torch.tanh(c_raw)
             latent = torch.tanh(o_raw).to(torch.float16)
-            val, idx = loopt4_ext.w8a16_add_max(latent, self.fold_w_q[r], self.fold_w_s[r], base[step_i])
+            if conf is None:
+                val, idx = loopt4_ext.w8a16_add_max(latent, self.fold_w_q[r], self.fold_w_s[r], base[step_i])
+            else:
+                logits_s = loopt4_ext.w8a16_linear(latent, self.fold_w_q[r], self.fold_w_s[r]).squeeze(0).float()
+                logits_s.add_(base[step_i].float())
+                sc = float(getattr(self.cfg, 'logit_softcap', 0.0) or 0.0)
+                if sc > 0.0:
+                    logits_s = sc * torch.tanh(logits_s / sc)
+                val, idx = logits_s.max(dim=-1, keepdim=True)
+                conf[step_i, 0] = val[0]
+                conf[step_i, 1] = torch.logsumexp(logits_s, dim=-1)
             self._argmax_xchg(r, val, idx, out[step_i : step_i + 1])
             prev_t = out[step_i : step_i + 1]
 
@@ -400,13 +410,13 @@ class Inkling2DSparkTP2Drafter:
         bad = [t.item() for t in (*self._p2p_to, *self._xg_to)]
         assert not any(bad), f"DSpark TP=2 P2P timed out during {what} (flags {bad})"
 
-    def _get_graph(self, num_draft: int, ctx_r: List[torch.Tensor]):
+    def _get_graph(self, num_draft: int, ctx_r: List[torch.Tensor], with_conf: bool = False):
         m = ctx_r[0].size(0)
-        key = (num_draft, m, ctx_r[0].data_ptr(), ctx_r[1].data_ptr())
+        key = (num_draft, m, ctx_r[0].data_ptr(), ctx_r[1].data_ptr(), bool(with_conf))
         ent = self._graphs.get(key)
         if ent is not None:
             return ent
-        s_ctl, s_out, side = [], [], []
+        s_ctl, s_out, s_conf, side = [], [], [], []
         for r in range(2):
             with torch.cuda.device(self.devs[r]):
                 c = torch.zeros((3,), device=self.devs[r], dtype=torch.long)
@@ -417,6 +427,7 @@ class Inkling2DSparkTP2Drafter:
                 c[2] = 1
                 s_ctl.append(c)
                 s_out.append(torch.empty((num_draft,), device=self.devs[r], dtype=torch.long))
+                s_conf.append(torch.empty((num_draft, 2), device=self.devs[r], dtype=torch.float32) if with_conf else None)
                 st = self._side[r]
                 st.wait_stream(torch.cuda.current_stream(self.devs[r]))
                 side.append(st)
@@ -428,7 +439,7 @@ class Inkling2DSparkTP2Drafter:
         for attempt in range(3):
             for r in range(2):
                 with torch.cuda.device(self.devs[r]), torch.cuda.stream(side[r]):
-                    self._draft_core(r, s_ctl[r], ctx_r[r], num_draft, s_out[r])
+                    self._draft_core(r, s_ctl[r], ctx_r[r], num_draft, s_out[r], s_conf[r])
             side[0].synchronize()
             side[1].synchronize()
             if attempt == 0:
@@ -441,15 +452,15 @@ class Inkling2DSparkTP2Drafter:
             with torch.cuda.device(self.devs[r]):
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, pool=self._pools[r], stream=side[r]):
-                    self._draft_core(r, s_ctl[r], ctx_r[r], num_draft, s_out[r])
+                    self._draft_core(r, s_ctl[r], ctx_r[r], num_draft, s_out[r], s_conf[r])
                 graphs.append(g)
-        ent = (graphs, s_ctl, s_out)
+        ent = (graphs, s_ctl, s_out, s_conf) if with_conf else (graphs, s_ctl, s_out)
         self._graphs[key] = ent
         return ent
 
-    def warm_step_graphs(self, num_draft: int, ctx_r: List[torch.Tensor], pos_lo: int, pos_hi: int):
+    def warm_step_graphs(self, num_draft: int, ctx_r: List[torch.Tensor], pos_lo: int, pos_hi: int, with_conf: bool = False):
         """Capture the step graph before a timed loop (pos_lo/pos_hi kept for callers)."""
-        self._get_graph(num_draft, ctx_r)  # one graph per (num_draft, ctx buffers): attention no longer depends on L
+        self._get_graph(num_draft, ctx_r, with_conf=with_conf)  # one graph per (num_draft, ctx buffers): attention no longer depends on L
 
     def launch(self, anchor_tok: int, cur_pos: int, num_draft: int, n_commit: int,
                ctx_r: List[torch.Tensor], streams: List[torch.cuda.Stream]) -> List[torch.Tensor]:
@@ -465,6 +476,20 @@ class Inkling2DSparkTP2Drafter:
                 s_ctl[r].copy_(h, non_blocking=True)
                 graphs[r].replay()
         return s_out
+
+
+    def launch_with_conf(self, anchor_tok: int, cur_pos: int, num_draft: int, n_commit: int,
+                         ctx_r: List[torch.Tensor], streams: List[torch.cuda.Stream]) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        """Like launch(), plus per-rank [num_draft, 2] float32 (local_max_logit, local_logsumexp) for --draft-min-p."""
+        assert cur_pos + max(ctx_r[0].size(0), self.block_size) < self.max_seq_len, "draft context exceeds drafter KV cache"
+        graphs, s_ctl, s_out, s_conf = self._get_graph(num_draft, ctx_r, with_conf=True)
+        for r in range(2):
+            h = self._ctl_host[r]
+            h[0], h[1], h[2] = anchor_tok, cur_pos, n_commit
+            with torch.cuda.device(self.devs[r]), torch.cuda.stream(streams[r]):
+                s_ctl[r].copy_(h, non_blocking=True)
+                graphs[r].replay()
+        return s_out, s_conf
 
     @torch.inference_mode()
     def draft_block(
