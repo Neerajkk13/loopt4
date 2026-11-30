@@ -657,7 +657,7 @@ class LoopT4Runtime:
         self.lock = threading.Lock()
         self.responses_history = {}
         self.responses_order = []
-        self._prefix_snaps = []   # List[{"ids": List[int], "snap": Dict}]
+        self._prefix_snap = None  # {"ids": List[int], "snap": Dict}
 
         ckpt = args.model_dir
         self.tok = Tokenizer.from_file(os.path.join(ckpt, "tokenizer.json"))
@@ -860,32 +860,19 @@ class LoopT4Runtime:
         start_idx = 0
         if (
             self.prefix_cache_enabled
-            and self._prefix_snaps
+            and self._prefix_snap is not None
             and hasattr(self.engine, "restore_prefix")
         ):
-            best_entry = None
-            best_miss = None  # (lcp, cached_ids)
-            for entry in reversed(self._prefix_snaps):
-                cached_ids = entry["ids"]
-                lim = min(len(cached_ids), len(prompt_ids) - 1)
-                lcp = 0
-                while lcp < lim and cached_ids[lcp] == prompt_ids[lcp]:
-                    lcp += 1
-                if lcp == len(cached_ids) and lcp > 0:
-                    if best_entry is None or lcp > len(best_entry["ids"]):
-                        best_entry = entry
-                elif best_miss is None or lcp > best_miss[0]:
-                    best_miss = (lcp, cached_ids)
-
-            if best_entry is not None:
-                self.engine.restore_prefix(best_entry["snap"], self.drafter)
-                reused = len(best_entry["ids"])
-                start_idx = reused
-            elif best_miss is not None:
-                lcp, cids = best_miss
-                old_tok = repr(self.tok.decode(cids[lcp:lcp + 4], skip_special_tokens=False))
-                new_tok = repr(self.tok.decode(prompt_ids[lcp:lcp + 4], skip_special_tokens=False))
-                _log(f"[cache miss] diverged at tok {lcp}/{len(cids)} ({old_tok} -> {new_tok})")
+            cached_ids = self._prefix_snap["ids"]
+            lim = min(len(cached_ids), len(prompt_ids) - 1)
+            lcp = 0
+            while lcp < lim and cached_ids[lcp] == prompt_ids[lcp]:
+                lcp += 1
+            # Full exact prefix hit when prompt strictly extends cached prompt
+            if lcp == len(cached_ids) and lcp > 0:
+                self.engine.restore_prefix(self._prefix_snap["snap"], self.drafter)
+                reused = lcp
+                start_idx = lcp
 
         if start_idx == 0:
             self.engine.reset_cache()
@@ -947,13 +934,7 @@ class LoopT4Runtime:
         ):
             try:
                 snap = self.engine.snapshot_prefix(first_tok, last_feat, self.drafter)
-                self._prefix_snaps = [e for e in self._prefix_snaps if e["ids"] != prompt_ids]
-                self._prefix_snaps.append({"ids": list(prompt_ids), "snap": snap})
-                # Keep up to 4 snapshots within a ~320k-token CPU RAM budget
-                while len(self._prefix_snaps) > 4 or (
-                    len(self._prefix_snaps) > 1 and sum(len(e["ids"]) for e in self._prefix_snaps) > 320000
-                ):
-                    self._prefix_snaps.pop(0)
+                self._prefix_snap = {"ids": list(prompt_ids), "snap": snap}
             except Exception as e:
                 _log(f"WARNING: prefix snapshot skipped: {e}")
 
@@ -1129,7 +1110,8 @@ class LoopT4Runtime:
                         finally:
                             sync_prog(phase="decode")
 
-                        seen_hist = list(prompt_ids) + [anchor_tok]
+                        use_penalties = (samp["repetition_penalty"] != 1.0 or samp["presence_penalty"] != 0.0)
+                        seen_set = (set(prompt_ids) | {anchor_tok}) if use_penalties else None
 
                         if not stop_requested():
                             if self.drafter is not None:
@@ -1202,9 +1184,15 @@ class LoopT4Runtime:
                                                 break
                                         bonus_tok = int(target_preds[n_accept])
                                     else:
+                                        prefetched = (
+                                            gd["top_vals"][0].cpu().float(),
+                                            gd["top_idxs"][0].cpu().long(),
+                                            gd["top_vals"][1].cpu().float(),
+                                            gd["top_idxs"][1].cpu().long() + self.engine.vocab_split,
+                                        )
                                         n_accept = 0
                                         bonus_tok = None
-                                        hist_step = list(seen_hist)
+                                        hist_step = set(seen_set) if seen_set is not None else None
                                         for i in range(num_draft):
                                             dtok = int(draft_toks[i])
                                             cand_tok, p_dtok = self.engine._sample_from_sharded_topk(
@@ -1213,12 +1201,13 @@ class LoopT4Runtime:
                                                 top_k=samp["top_k"], min_p=samp["min_p"],
                                                 repetition_penalty=samp["repetition_penalty"],
                                                 presence_penalty=samp["presence_penalty"],
-                                                generator=gen, reject_tok=dtok,
+                                                generator=gen, reject_tok=dtok, prefetched=prefetched,
                                             )
                                             u = float(torch.rand((), generator=gen).item()) if samp["temperature"] > 0.0 else (1.0 if cand_tok == dtok else 2.0)
                                             if p_dtok >= 1.0 or u < p_dtok:
                                                 n_accept += 1
-                                                hist_step.append(dtok)
+                                                if hist_step is not None:
+                                                    hist_step.add(dtok)
                                             else:
                                                 bonus_tok = cand_tok
                                                 break
@@ -1229,7 +1218,7 @@ class LoopT4Runtime:
                                                 top_k=samp["top_k"], min_p=samp["min_p"],
                                                 repetition_penalty=samp["repetition_penalty"],
                                                 presence_penalty=samp["presence_penalty"],
-                                                generator=gen,
+                                                generator=gen, prefetched=prefetched,
                                             )
 
                                     n_commit = n_accept + 1
@@ -1239,7 +1228,8 @@ class LoopT4Runtime:
 
                                     step_emitted = [*[int(x) for x in draft_toks[:n_accept]], int(bonus_tok)]
                                     anchor_tok = int(bonus_tok)
-                                    seen_hist.extend(step_emitted)
+                                    if seen_set is not None:
+                                        seen_set.update(step_emitted)
                                     before_dec = decode_toks[0]
                                     try:
                                         accept_tokens(step_emitted, from_prefill=False)
@@ -1263,7 +1253,7 @@ class LoopT4Runtime:
                                         preds, _ = self.engine.forward_greedy_tp2([next_tok], self.engine.pos)
                                     else:
                                         preds, _ = self.engine.forward_sample_tp2(
-                                            [next_tok], self.engine.pos, seen_hist,
+                                            [next_tok], self.engine.pos, seen_set,
                                             temperature=samp["temperature"], top_p=samp["top_p"],
                                             top_k=samp["top_k"], min_p=samp["min_p"],
                                             repetition_penalty=samp["repetition_penalty"],
@@ -1272,7 +1262,8 @@ class LoopT4Runtime:
                                         )
                                     self.engine.pos += 1
                                     next_tok = int(preds[0])
-                                    seen_hist.append(next_tok)
+                                    if seen_set is not None:
+                                        seen_set.add(next_tok)
                                     before_dec = decode_toks[0]
                                     try:
                                         accept_tokens([next_tok], from_prefill=False)
@@ -2011,7 +2002,7 @@ def main():
     ap.add_argument("--max-len", type=int, default=262144)
     ap.add_argument("--chunk-size", type=int, default=1024)
     ap.add_argument("--dspark", action="store_true")
-    ap.add_argument("--draft-n", type=int, default=6)
+    ap.add_argument("--draft-n", type=int, default=4)
     ap.add_argument("--max-gen", type=int, default=16384)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=0.95)
