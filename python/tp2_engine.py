@@ -743,6 +743,7 @@ class LoopT4TP2Engine:
             return logits, aux
         return logits
 
+    @torch.inference_mode()
     def _capture_tp2_graphs(self, M: int):
         # Save live KV & sconv state before warmup
         self.snapshot_all_conv()
