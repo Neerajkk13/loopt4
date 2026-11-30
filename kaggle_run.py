@@ -35,13 +35,13 @@ MODEL_REVISION = os.environ.get("LLM_MODEL_REVISION") or None
 MAX_LEN = int(os.environ.get("LLM_MAX_LEN", "262144"))            # up to 327680 (328k) on 2x T4
 CHUNK_SIZE = int(os.environ.get("LLM_LOOPT4_CHUNK_SIZE", "1024"))
 DSPARK = os.environ.get("LLM_LOOPT4_DSPARK", "1").lower() in ("1", "true", "yes", "on")
-DRAFT_N = int(os.environ.get("LLM_LOOPT4_DRAFT_N", "4"))
-MAX_GEN = int(os.environ.get("LLM_LOOPT4_MAX_GEN", "16384"))
+DRAFT_N = int(os.environ.get("LLM_LOOPT4_DRAFT_N", "6"))
+DRAFT_MIN_P = float(os.environ.get("LLM_LOOPT4_DRAFT_MIN_P", "0.6"))
+MAX_GEN = int(os.environ.get("LLM_LOOPT4_MAX_GEN", "32000"))
 LOG_INTERVAL = float(os.environ.get("LLM_LOOPT4_LOG_INTERVAL", "15"))
 PREFIX_CACHE = os.environ.get("LLM_LOOPT4_PREFIX_CACHE", "1").lower() in ("1", "true", "yes", "on")
 LOOP_GUARD = os.environ.get("LLM_LOOPT4_LOOP_GUARD", "1").lower() in ("1", "true", "yes", "on")
 CONCISE_TOOLS = os.environ.get("LLM_LOOPT4_CONCISE_TOOLS", "1").lower() in ("1", "true", "yes", "on")
-
 TEMPERATURE = os.environ.get("LLM_TEMPERATURE", "0.6")            # "0" for bit-exact greedy
 TOP_P = os.environ.get("LLM_TOP_P", "0.95")
 TOP_K = os.environ.get("LLM_TOP_K", "20")
@@ -314,6 +314,7 @@ def main():
         "--max-len", str(MAX_LEN),
         "--chunk-size", str(CHUNK_SIZE),
         "--draft-n", str(DRAFT_N),
+        "--draft-min-p", str(DRAFT_MIN_P),
         "--max-gen", str(MAX_GEN),
         "--temperature", str(TEMPERATURE),
         "--top-p", str(TOP_P),
