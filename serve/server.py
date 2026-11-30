@@ -636,6 +636,7 @@ class LoopT4Runtime:
         self.api_key = args.api_key
         self.use_dspark = args.dspark
         self.num_draft = args.draft_n
+        self.draft_min_p = max(0.0, min(1.0, float(getattr(args, "draft_min_p", 0.0))))
         self.max_gen = args.max_gen
         self.chunk_size = max(64, min(1024, int(getattr(args, "chunk_size", 1024))))
         self.prefix_cache_enabled = bool(getattr(args, "prefix_cache", True))
@@ -732,7 +733,7 @@ class LoopT4Runtime:
 
         slots = max(16384, min(327680, ((args.max_len + 16383) // 16384) * 16384))
         self.slots = slots
-        _log(f"Loading {ckpt} (slots={slots}, max_gen={self.max_gen}, dspark={self.use_dspark}, K={self.num_draft}) ...")
+        _log(f"Loading {ckpt} (slots={slots}, max_gen={self.max_gen}, dspark={self.use_dspark}, K={self.num_draft}, draft_min_p={self.draft_min_p}) ...")
 
         cfg = Inkling2MiniConfig(max_global_seq_len=16384)
         tp_weights = load_real_inkling2_tp2(ckpt, cfg, keep_full_lm_head=False)
@@ -749,14 +750,25 @@ class LoopT4Runtime:
             _log("WARNING: mtp.safetensors not found; falling back to M=1 decode.")
 
         warm_ids = self.tok.encode("The capital of France is").ids
+        self._draft_ctx_r = None
         if self.drafter is not None:
             self.engine.generate_dspark(warm_ids, self.drafter, max_new_tokens=8, num_draft=self.num_draft)
-            M_verify = self.num_draft + 1
-            if M_verify not in self.engine._graphs:
-                self.engine._capture_tp2_graphs(M_verify)
-                gd = self.engine._graphs[M_verify]
-                tp2_draft = hasattr(self.drafter, "launch")
-                self.drafter.warm_step_graphs(self.num_draft, gd["aux_r"] if tp2_draft else gd["aux"], 0, 64)
+            tp2_draft = hasattr(self.drafter, "launch")
+            use_conf_init = tp2_draft and self.draft_min_p > 0.0 and hasattr(self.drafter, "launch_with_conf")
+            m_targets = list(range(2, self.num_draft + 2)) if use_conf_init else [self.num_draft + 1]
+            for m_v in m_targets:
+                if m_v not in self.engine._graphs:
+                    self.engine._capture_tp2_graphs(m_v)
+            if tp2_draft:
+                max_m = getattr(self.engine, "max_spec_m", self.num_draft + 1)
+                self._draft_ctx_r = [
+                    torch.zeros((max_m, 4, cfg.hidden_size), device=self.engine.devs[r], dtype=torch.float32)
+                    for r in range(2)
+                ]
+                self.drafter.warm_step_graphs(self.num_draft, self._draft_ctx_r, 0, 64, with_conf=use_conf_init)
+            else:
+                gd = self.engine._graphs[self.num_draft + 1]
+                self.drafter.warm_step_graphs(self.num_draft, gd["aux"], 0, 64)
         else:
             self.engine.generate(warm_ids, max_new_tokens=8)
             if self.engine.use_cuda_graph and 1 not in self.engine._graphs:
@@ -1116,21 +1128,24 @@ class LoopT4Runtime:
                         if not stop_requested():
                             if self.drafter is not None:
                                 num_draft = self.num_draft
-                                M_verify = num_draft + 1
-                                if M_verify not in self.engine._graphs:
-                                    self.engine._capture_tp2_graphs(M_verify)
-                                gd = self.engine._graphs[M_verify]
                                 tp2_draft = hasattr(self.drafter, "launch")
-                                aux_buf = gd["aux"]
+                                use_conf = tp2_draft and self.draft_min_p > 0.0 and hasattr(self.drafter, "launch_with_conf")
+                                m_targets = list(range(2, num_draft + 2)) if use_conf else [num_draft + 1]
+                                for m_v in m_targets:
+                                    if m_v not in self.engine._graphs:
+                                        self.engine._capture_tp2_graphs(m_v)
+                                ctx_buf_r = self._draft_ctx_r if tp2_draft else None
+                                aux_buf = self.engine._graphs[num_draft + 1]["aux"]
                                 for r in (range(2) if tp2_draft else [1]):
                                     with torch.cuda.device(self.engine.devs[r]):
-                                        gd["aux_r"][r][0].copy_(last_feat[0].to(self.engine.devs[r]))
+                                        dst_init = ctx_buf_r[r][0] if tp2_draft else self.engine._graphs[num_draft + 1]["aux_r"][r][0]
+                                        dst_init.copy_(last_feat[0].to(self.engine.devs[r]))
                                 torch.cuda.synchronize(0)
                                 torch.cuda.synchronize(1)
-                                self.drafter.warm_step_graphs(
-                                    num_draft, gd["aux_r"] if tp2_draft else aux_buf,
-                                    self.engine.pos, self.engine.pos + n_gen + M_verify,
-                                )
+                                if tp2_draft:
+                                    self.drafter.warm_step_graphs(num_draft, ctx_buf_r, self.engine.pos, self.engine.pos + n_gen + num_draft + 1, with_conf=use_conf)
+                                else:
+                                    self.drafter.warm_step_graphs(num_draft, aux_buf, self.engine.pos, self.engine.pos + n_gen + num_draft + 1)
                                 n_commit = 1
                                 torch.cuda.synchronize(0)
                                 torch.cuda.synchronize(1)
@@ -1139,27 +1154,52 @@ class LoopT4Runtime:
 
                                 max_pos_limit = min(self.slots, getattr(self.drafter, "max_seq_len", self.slots))
                                 block_sz = getattr(self.drafter, "block_size", 8)
+                                pos_margin = max(ctx_buf_r[0].size(0) if tp2_draft else (num_draft + 1), block_sz)
 
                                 while not stop_requested():
-                                    if self.engine.pos + max(M_verify, block_sz) >= max_pos_limit:
+                                    if self.engine.pos + pos_margin >= max_pos_limit:
                                         stop_detail[0] = "kv_limit"
                                         break
                                     if tp2_draft:
-                                        d_out = self.drafter.launch(
-                                            anchor_tok, self.engine.pos, num_draft, n_commit,
-                                            gd["aux_r"], self.engine.streams,
-                                        )
+                                        if use_conf:
+                                            d_out, d_conf = self.drafter.launch_with_conf(
+                                                anchor_tok, self.engine.pos, num_draft, n_commit,
+                                                ctx_buf_r, self.engine.streams,
+                                            )
+                                            self.engine.streams[0].synchronize()
+                                            self.engine.streams[1].synchronize()
+                                            c0 = d_conf[0].cpu()
+                                            c1 = d_conf[1].cpu()
+                                            m_all = torch.maximum(c0[:, 0], c1[:, 0])
+                                            lse_all = torch.logaddexp(c0[:, 1], c1[:, 1])
+                                            p_top1 = torch.exp(m_all - lse_all).tolist()
+                                            k_keep = 0
+                                            while k_keep < num_draft and p_top1[k_keep] >= self.draft_min_p:
+                                                k_keep += 1
+                                            k_keep = max(1, k_keep)
+                                        else:
+                                            d_out = self.drafter.launch(
+                                                anchor_tok, self.engine.pos, num_draft, n_commit,
+                                                ctx_buf_r, self.engine.streams,
+                                            )
+                                            k_keep = num_draft
+
+                                        M_verify = k_keep + 1
+                                        gd = self.engine._graphs[M_verify]
                                         self.engine.snapshot_all_conv()
                                         for r in range(2):
                                             with torch.cuda.device(self.engine.devs[r]), torch.cuda.stream(self.engine.streams[r]):
                                                 gd["toks"][r][0:1].fill_(anchor_tok)
-                                                gd["toks"][r][1:].copy_(d_out[r])
+                                                gd["toks"][r][1:].copy_(d_out[r][:k_keep])
                                                 gd["pos"][r].fill_(self.engine.pos)
                                                 gd["g"][r].replay()
                                         self.engine.streams[0].synchronize()
                                         self.engine.streams[1].synchronize()
-                                        draft_toks = d_out[1].tolist()
+                                        draft_toks = d_out[1][:k_keep].tolist()
                                     else:
+                                        k_keep = num_draft
+                                        M_verify = k_keep + 1
+                                        gd = self.engine._graphs[M_verify]
                                         draft_toks = self.drafter.draft_block(
                                             anchor_tok, self.engine.pos, None,
                                             num_draft=num_draft, ctx_feats=aux_buf, n_commit=n_commit,
@@ -1177,7 +1217,7 @@ class LoopT4Runtime:
                                     if not stochastic:
                                         target_preds = self.engine._merge_preds(gd, M_verify)
                                         n_accept = 0
-                                        for i in range(num_draft):
+                                        for i in range(k_keep):
                                             if target_preds[i] == draft_toks[i]:
                                                 n_accept += 1
                                             else:
@@ -1193,7 +1233,7 @@ class LoopT4Runtime:
                                         n_accept = 0
                                         bonus_tok = None
                                         hist_step = set(seen_set) if seen_set is not None else None
-                                        for i in range(num_draft):
+                                        for i in range(k_keep):
                                             dtok = int(draft_toks[i])
                                             cand_tok, p_dtok = self.engine._sample_from_sharded_topk(
                                                 gd, i, hist_step,
@@ -1213,7 +1253,7 @@ class LoopT4Runtime:
                                                 break
                                         if bonus_tok is None:
                                             bonus_tok, _ = self.engine._sample_from_sharded_topk(
-                                                gd, num_draft, hist_step,
+                                                gd, k_keep, hist_step,
                                                 temperature=samp["temperature"], top_p=samp["top_p"],
                                                 top_k=samp["top_k"], min_p=samp["min_p"],
                                                 repetition_penalty=samp["repetition_penalty"],
@@ -1225,6 +1265,10 @@ class LoopT4Runtime:
                                     if n_commit < M_verify:
                                         self.engine.rollback_all_conv(n_commit)
                                     self.engine.pos += n_commit
+                                    if tp2_draft:
+                                        for r in range(2):
+                                            with torch.cuda.device(self.engine.devs[r]), torch.cuda.stream(self.engine.streams[r]):
+                                                ctx_buf_r[r][:n_commit].copy_(gd["aux_r"][r][:n_commit])
 
                                     step_emitted = [*[int(x) for x in draft_toks[:n_accept]], int(bonus_tok)]
                                     anchor_tok = int(bonus_tok)
@@ -2002,7 +2046,8 @@ def main():
     ap.add_argument("--max-len", type=int, default=262144)
     ap.add_argument("--chunk-size", type=int, default=1024)
     ap.add_argument("--dspark", action="store_true")
-    ap.add_argument("--draft-n", type=int, default=4)
+    ap.add_argument("--draft-n", type=int, default=6)
+    ap.add_argument("--draft-min-p", type=float, default=0.0)
     ap.add_argument("--max-gen", type=int, default=16384)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=0.95)
