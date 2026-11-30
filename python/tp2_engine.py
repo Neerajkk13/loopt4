@@ -832,12 +832,16 @@ class LoopT4TP2Engine:
         presence_penalty: float = 0.0,
         generator: Optional[torch.Generator] = None,
         reject_tok: Optional[int] = None,
+        prefetched=None,
     ) -> Tuple[int, float]:
         """Exact top-128 (64/rank) sharded vocabulary sampling with logit_softcap, penalties, top_k, min_p, top_p."""
-        v0 = gd["top_vals"][0][row].float().cpu()
-        i0 = gd["top_idxs"][0][row].long().cpu()
-        v1 = gd["top_vals"][1][row].float().cpu()
-        i1 = gd["top_idxs"][1][row].long().cpu() + self.vocab_split
+        if prefetched is not None:
+            v0, i0, v1, i1 = prefetched[0][row], prefetched[1][row], prefetched[2][row], prefetched[3][row]
+        else:
+            v0 = gd['top_vals'][0][row].cpu().float()
+            i0 = gd['top_idxs'][0][row].cpu().long()
+            v1 = gd['top_vals'][1][row].cpu().float()
+            i1 = gd['top_idxs'][1][row].cpu().long() + self.vocab_split
 
         vals = torch.cat([v0, v1], dim=0)
         idxs = torch.cat([i0, i1], dim=0)
@@ -846,7 +850,7 @@ class LoopT4TP2Engine:
             vals = sc * torch.tanh(vals / sc)
 
         if seen_ids and (repetition_penalty != 1.0 or presence_penalty != 0.0):
-            seen_set = set(seen_ids)
+            seen_set = seen_ids if isinstance(seen_ids, set) else set(seen_ids)
             mask = torch.tensor([int(t) in seen_set for t in idxs.tolist()], dtype=torch.bool)
             if mask.any():
                 if repetition_penalty != 1.0:
@@ -1153,14 +1157,15 @@ class LoopT4TP2Engine:
         if temperature <= 0.0 and repetition_penalty == 1.0 and presence_penalty == 0.0:
             return self._merge_preds(gd, M), gd["aux"]
         out = []
-        hist = list(seen_ids)
+        hist = set(seen_ids) if seen_ids else None
         for m in range(M):
             tok, _ = self._sample_from_sharded_topk(
                 gd, m, hist, temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
                 repetition_penalty=repetition_penalty, presence_penalty=presence_penalty, generator=generator,
             )
             out.append(tok)
-            hist.append(tok)
+            if hist is not None:
+                hist.add(tok)
         return out, gd["aux"]
 
     @torch.inference_mode()
