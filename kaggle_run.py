@@ -37,6 +37,9 @@ CHUNK_SIZE = int(os.environ.get("LLM_LOOPT4_CHUNK_SIZE", "1024"))
 DSPARK = os.environ.get("LLM_LOOPT4_DSPARK", "1").lower() in ("1", "true", "yes", "on")
 DRAFT_N = int(os.environ.get("LLM_LOOPT4_DRAFT_N", "6"))
 DRAFT_MIN_P = float(os.environ.get("LLM_LOOPT4_DRAFT_MIN_P", "0.6"))
+LORA_REPO = os.environ.get("LLM_LORA_REPO", "").strip()
+LORA_DIR = os.environ.get("LLM_LORA_DIR", "").strip()
+LORA_SCALE = os.environ.get("LLM_LORA_SCALE", "1.0").strip()
 MAX_GEN = int(os.environ.get("LLM_LOOPT4_MAX_GEN", "32000"))
 LOG_INTERVAL = float(os.environ.get("LLM_LOOPT4_LOG_INTERVAL", "15"))
 PREFIX_CACHE = os.environ.get("LLM_LOOPT4_PREFIX_CACHE", "1").lower() in ("1", "true", "yes", "on")
@@ -303,6 +306,17 @@ def main():
     ensure_cloudflared()
     model_dir = download_model(hf_token)
 
+    _lora_dir = LORA_DIR
+    if LORA_REPO and not _lora_dir:
+        from huggingface_hub import snapshot_download as _lora_snap_dl
+        _lora_dir = "/tmp/" + LORA_REPO.replace("/", "_")
+        _lora_snap_dl(
+            repo_id=LORA_REPO,
+            local_dir=_lora_dir,
+            allow_patterns=["adapter_config.json", "adapter_model.safetensors"],
+            token=os.environ.get("HF_TOKEN") or None,
+        )
+        print(f"[lora] Ready: {LORA_REPO} -> {_lora_dir}", flush=True)
     cmd = [
         sys.executable, "-u", os.path.join(lt_dir, "serve", "server.py"),
         "--loopt4-dir", lt_dir,
@@ -315,6 +329,7 @@ def main():
         "--chunk-size", str(CHUNK_SIZE),
         "--draft-n", str(DRAFT_N),
         "--draft-min-p", str(DRAFT_MIN_P),
+        *(["--lora-dir", _lora_dir, "--lora-scale", str(LORA_SCALE)] if _lora_dir else []),
         "--max-gen", str(MAX_GEN),
         "--temperature", str(TEMPERATURE),
         "--top-p", str(TOP_P),
