@@ -637,6 +637,8 @@ class LoopT4Runtime:
         self.use_dspark = args.dspark
         self.num_draft = args.draft_n
         self.draft_min_p = max(0.0, min(1.0, float(getattr(args, "draft_min_p", 0.0))))
+        self.lora_dir = (getattr(args, "lora_dir", "") or "").strip()
+        self.lora_scale = float(getattr(args, "lora_scale", 1.0))
         self.max_gen = args.max_gen
         self.chunk_size = max(64, min(1024, int(getattr(args, "chunk_size", 1024))))
         self.prefix_cache_enabled = bool(getattr(args, "prefix_cache", True))
@@ -733,10 +735,14 @@ class LoopT4Runtime:
 
         slots = max(16384, min(327680, ((args.max_len + 16383) // 16384) * 16384))
         self.slots = slots
-        _log(f"Loading {ckpt} (slots={slots}, max_gen={self.max_gen}, dspark={self.use_dspark}, K={self.num_draft}, draft_min_p={self.draft_min_p}) ...")
+        lora_tag = f", lora={self.lora_dir} (scale={self.lora_scale:g})" if self.lora_dir else ""
+        _log(f"Loading {ckpt} (slots={slots}, max_gen={self.max_gen}, dspark={self.use_dspark}, K={self.num_draft}, draft_min_p={self.draft_min_p}{lora_tag}) ...")
 
         cfg = Inkling2MiniConfig(max_global_seq_len=16384)
-        tp_weights = load_real_inkling2_tp2(ckpt, cfg, keep_full_lm_head=False)
+        tp_weights = load_real_inkling2_tp2(
+            ckpt, cfg, keep_full_lm_head=False,
+            lora_dir=self.lora_dir or None, lora_scale=self.lora_scale,
+        )
         self.engine = LoopT4TP2Engine(cfg, tp_weights, use_cuda_graph=True)
         self.engine.alloc_global_kv(int8=True, slots=slots)
         self.num_draft = max(1, min(int(self.num_draft), getattr(self.engine, "max_spec_m", 8) - 1))
@@ -2040,6 +2046,8 @@ def main():
     ap.add_argument("--loopt4-dir", default=os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--model-id", required=True)
+    ap.add_argument("--lora-dir", default="")
+    ap.add_argument("--lora-scale", type=float, default=1.0)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--api-key", default="")
