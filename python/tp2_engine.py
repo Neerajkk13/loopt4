@@ -1,4 +1,7 @@
+import json
+import math
 import os
+import re
 import time
 import torch
 import torch.nn.functional as F
@@ -91,7 +94,100 @@ def _rms_norm_fp16(x_f32: torch.Tensor, w_f16: torch.Tensor, eps: float) -> torc
     return (x_f32 * inv).to(torch.float16) * w_f16
 
 
-def load_real_inkling2_tp2(checkpoint_dir: str, cfg: Inkling2MiniConfig, keep_full_lm_head: bool = False) -> Dict:
+
+_LORA_ATTN_KEY_RE = re.compile(
+    r"(?:^|\.)layers\.(\d+)\.(?:self_attn\.(q_proj|k_proj|v_proj|o_proj)(?:\.linear)?|attn\.(wq_du|wk_dv|wv_dv|wo_ud))\.lora_(A|B)\.weight$"
+)
+_LORA_PROJ_MAP = {
+    "q_proj": "q_proj", "k_proj": "k_proj", "v_proj": "v_proj", "o_proj": "o_proj",
+    "wq_du": "q_proj",  "wk_dv": "k_proj",  "wv_dv": "v_proj",  "wo_ud": "o_proj",
+}
+
+
+def _load_lora_state(lora_dir: str, lora_scale: float = 1.0) -> Dict:
+    """Loads a PEFT attention LoRA adapter (safetensors + adapter_config.json) on CPU for on-load merge."""
+    if os.path.isfile(lora_dir):
+        st_path = lora_dir
+        cfg_path = os.path.join(os.path.dirname(lora_dir), "adapter_config.json")
+    else:
+        st_path = os.path.join(lora_dir, "adapter_model.safetensors")
+        cfg_path = os.path.join(lora_dir, "adapter_config.json")
+
+    if not os.path.isfile(st_path):
+        raise FileNotFoundError(f"LoRA weights not found: {st_path}")
+    if not os.path.isfile(cfg_path):
+        raise FileNotFoundError(f"LoRA adapter_config.json not found: {cfg_path}")
+
+    with open(cfg_path, encoding="utf-8") as cf:
+        acfg = json.load(cf)
+
+    if acfg.get("use_dora", False):
+        raise NotImplementedError("DoRA adapters are not supported in LoopT4 on-load merge.")
+    if acfg.get("modules_to_save"):
+        raise NotImplementedError(f"modules_to_save is not supported: {acfg['modules_to_save']}")
+
+    r = int(acfg["r"])
+    alpha = float(acfg.get("lora_alpha", r))
+    use_rslora = bool(acfg.get("use_rslora", False))
+    fan_in_fan_out = bool(acfg.get("fan_in_fan_out", False))
+    scale = (alpha / math.sqrt(r) if use_rslora else alpha / float(r)) * float(lora_scale)
+
+    raw_pairs: Dict[Tuple[int, str], Dict[str, torch.Tensor]] = {}
+    unmatched: List[str] = []
+    with safe_open(st_path, framework="pt", device="cpu") as lf:
+        for k in lf.keys():
+            m = _LORA_ATTN_KEY_RE.search(k)
+            if not m:
+                unmatched.append(k)
+                continue
+            layer_idx = int(m.group(1))
+            proj = _LORA_PROJ_MAP[m.group(2) or m.group(3)]
+            ab = m.group(4)
+            raw_pairs.setdefault((layer_idx, proj), {})[ab] = lf.get_tensor(k)
+
+    if unmatched:
+        raise ValueError(f"Unsupported non-attention LoRA tensors ({len(unmatched)}): {unmatched[:5]}")
+
+    pairs: Dict[Tuple[int, str], Tuple[torch.Tensor, torch.Tensor]] = {}
+    for key, d in raw_pairs.items():
+        if "A" not in d or "B" not in d:
+            raise ValueError(f"Incomplete LoRA A/B pair for layer/proj {key}: {list(d.keys())}")
+        pairs[key] = (d["A"], d["B"])
+
+    return {
+        "path": lora_dir,
+        "r": r,
+        "alpha": alpha,
+        "scale": scale,
+        "fan_in_fan_out": fan_in_fan_out,
+        "pairs": pairs,
+        "applied": 0,
+    }
+
+
+def _merge_lora_weight(w_cpu: torch.Tensor, lora_state: Dict, layer_idx: int, proj: str) -> torch.Tensor:
+    pair = lora_state["pairs"].pop((layer_idx, proj), None)
+    if pair is None:
+        return w_cpu
+    lora_a, lora_b = pair
+    delta = torch.matmul(lora_b.float(), lora_a.float())
+    if lora_state["fan_in_fan_out"]:
+        delta = delta.t()
+    if delta.shape != w_cpu.shape:
+        raise ValueError(
+            f"LoRA shape mismatch at layer {layer_idx} {proj}: delta {tuple(delta.shape)} != base {tuple(w_cpu.shape)}"
+        )
+    lora_state["applied"] += 1
+    return w_cpu.float().add_(delta, alpha=lora_state["scale"])
+
+
+def load_real_inkling2_tp2(
+    checkpoint_dir: str,
+    cfg: Inkling2MiniConfig,
+    keep_full_lm_head: bool = False,
+    lora_dir: Optional[str] = None,
+    lora_scale: float = 1.0,
+) -> Dict:
     """Loads thinkingmachines/Inkling-2-Mini directly sharded TP=2 across cuda:0 & cuda:1."""
     st_path = os.path.join(checkpoint_dir, "model-00001-of-00001.safetensors")
     if not os.path.exists(st_path):
@@ -105,6 +201,8 @@ def load_real_inkling2_tp2(checkpoint_dir: str, cfg: Inkling2MiniConfig, keep_fu
     V = cfg.usable_vocab_size
     V0 = ((V // 2) + 63) // 64 * 64  # 100032 (aligned to 64 rows)
     I_half = cfg.intermediate_size // 2  # 576
+
+    lora_state = _load_lora_state(lora_dir, lora_scale=lora_scale) if lora_dir else None
 
     with safe_open(st_path, framework="pt", device="cpu") as f:
         def rep(key: str, dtype: torch.dtype):
@@ -172,6 +270,11 @@ def load_real_inkling2_tp2(checkpoint_dir: str, cfg: Inkling2MiniConfig, keep_fu
             wk_cpu  = f.get_tensor(lp + "attn.wk_dv.weight")       # [1024, 2304]
             wv_cpu  = f.get_tensor(lp + "attn.wv_dv.weight")       # [1024, 2304]
             wo_cpu  = f.get_tensor(lp + "attn.wo_ud.weight")       # [2304, 3072]
+            if lora_state is not None:
+                wq_cpu = _merge_lora_weight(wq_cpu, lora_state, l, "q_proj")
+                wk_cpu = _merge_lora_weight(wk_cpu, lora_state, l, "k_proj")
+                wv_cpu = _merge_lora_weight(wv_cpu, lora_state, l, "v_proj")
+                wo_cpu = _merge_lora_weight(wo_cpu, lora_state, l, "o_proj")
             wr_cpu  = f.get_tensor(lp + "attn.wr_du.weight")       # [384, 2304]
             ws_cpu  = f.get_tensor(lp + "attn.attn_sink_proj.weight") # [24, 2304]
             ql2_cpu = f.get_tensor(lp + "attn.q_l2_clip.scale")    # [24, 128]
@@ -274,6 +377,16 @@ def load_real_inkling2_tp2(checkpoint_dir: str, cfg: Inkling2MiniConfig, keep_fu
                 ranks[r]["layers"][l] = lw
 
             del w13_raw, s13_raw, w13_g, w13_u, s13_g, s13_u, w2_raw, s2_raw
+
+    if lora_state is not None:
+        if lora_state["pairs"]:
+            raise ValueError(f"Unconsumed LoRA tensors remain: {list(lora_state['pairs'].keys())[:5]}")
+        print(
+            f"[loopt4] Merged LoRA adapter ({lora_state['applied']} projections, "
+            f"r={lora_state['r']}, alpha={lora_state['alpha']:g}, scale={lora_state['scale']:.4g}) "
+            f"from {lora_state['path']}",
+            flush=True,
+        )
 
     return {
         "ranks": ranks,
