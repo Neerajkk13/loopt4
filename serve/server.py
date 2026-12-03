@@ -320,10 +320,12 @@ def _detect_repeat_loop(tids):
     n = len(tids)
     if n < 128:
         return None
-    tail = tids[-1024:]
+
+    # 1. Exact periodic loop detector (periods 1..640 over last 2048 tokens)
+    tail = tids[-2048:]
     m = len(tail)
     last = tail[-1]
-    for p in range(1, min(257, m // 3 + 1)):
+    for p in range(1, min(641, m // 3 + 1)):
         if tail[-1 - p] != last:
             continue
         req = 128 if p == 1 else (240 if p <= 3 else (384 if p <= 64 else max(512, p * 3)))
@@ -333,6 +335,17 @@ def _detect_repeat_loop(tids):
             continue
         if tail[m - req:m - p] == tail[m - req + p:m]:
             return p, req // p, req
+
+    # 2. Fuzzy / long-period loop detector (catches 300-1200 tok cycles & slight token drift)
+    for win, stride, max_uniq_ratio in ((2400, 4, 0.30), (4096, 8, 0.32)):
+        if n < win:
+            continue
+        w = tids[-win:]
+        n_shingles = (win - 16) // stride + 1
+        uniq = {tuple(w[i:i + 16]) for i in range(0, win - 15, stride)}
+        if len(uniq) / n_shingles < max_uniq_ratio:
+            est_p = max(16, len(uniq) * stride)
+            return est_p, max(2, win // est_p), win
     return None
 
 
@@ -1377,6 +1390,8 @@ class LoopT4Runtime:
                 stop_log.set()
                 if rep_thread is not None:
                     rep_thread.join(timeout=1.0)
+                if "out of memory" in str(e).lower():
+                    torch.cuda.empty_cache()
                 _log(f"[{req_id}] Worker error: {e}")
                 traceback.print_exc()
                 ev_q.put(("error", str(e)))
