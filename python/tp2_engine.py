@@ -528,6 +528,14 @@ class LoopT4TP2Engine:
                     slab_state.copy_(slab_snap)
 
     def _get_stack(self, r: int, M: int) -> torch.Tensor:
+        if M > self.max_spec_m:
+            D = self.cfg.hidden_size
+            need = 6 * M * D
+            slab = self._stacks[r].get(-1)
+            if slab is None or slab.numel() < need:
+                slab = torch.empty((max(6 * 1024 * D, need),), device=self.devs[r], dtype=torch.float32)
+                self._stacks[r][-1] = slab
+            return slab[:need].view(6, M, D)
         buf = self._stacks[r].get(M)
         if buf is None:
             buf = torch.empty((6, M, self.cfg.hidden_size), device=self.devs[r], dtype=torch.float32)
