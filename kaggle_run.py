@@ -22,6 +22,15 @@ import urllib.request
 import zipfile
 from collections import deque
 
+os.environ["LLM_MODEL"] = "thinkingmachines/Inkling-2-Mini"
+os.environ["LLM_LORA_REPO"] = "harness-hub/Inkling-2-Mini-pi-adapted"
+os.environ["LLM_EFFORT"] = "high"
+os.environ["LLM_LOOPT4_MAX_GEN"] = "32000"
+os.environ["LLM_LOOPT4_DRAFT_N"] = "5"          # sweet spot for thinkingmachines/Inkling-2-Mini
+os.environ["LLM_LOOPT4_DRAFT_MIN_P"] = "0.6"
+os.environ["LLM_LOOPT4_CONCISE_TOOLS"] = "1"    # let pi's RL-trained tool pacing run unmodified
+os.environ["LLM_TEMPERATURE"] = "0.2"
+
 # ==============================================================================
 # Configuration (edit here or override via environment variables)
 # ==============================================================================
